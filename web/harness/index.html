@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="en">
+  <head>
+<script>
+/* Windows sync shell: the Harness iframe uses the parent page's info bridge.
+   The parent owns the local/P2P connection and routes webRpc/webFetch/stream*. */
+(function () {
+  try {
+    var root = document.documentElement;
+    if (root) {
+      root.setAttribute('data-windows-titlebar', '');
+      root.style.setProperty('--dsh-windows-titlebar-height', '40px');
+    }
+  } catch (e) {}
+  if (window.parent === window) return;
+  window.__diygoApp = {
+    requestInfo: function (action, extra, timeout) {
+      var app = window.parent && window.parent.__diygoApp;
+      if (!app || typeof app.requestInfo !== 'function') {
+        return Promise.reject(Object.assign(new Error('同步端尚未连接'), { code: 'not_ready' }));
+      }
+      return Promise.resolve().then(function () {
+        return app.requestInfo(action, extra || {}, timeout || 30000);
+      }).then(function (value) {
+        // Stream frames are validated with cross-realm-sensitive prototype
+        // checks inside DSH. Re-parse them in this iframe realm so plain
+        // objects yielded by the stream pass DSH's ready/frame validation.
+        if (action === 'streamOpen' || action === 'streamPoll') {
+          try { return JSON.parse(JSON.stringify(value)); } catch (e) { return value; }
+        }
+        return value;
+      });
+    }
+  };
+})();
+</script>
+
+<script>/**
+ * Browser-side draft: DSH __DSH_TRANSPORT__ over DIY-GO requestInfo.
+ *
+ * This file is not installed into the APK or formal app JS. It assumes:
+ *   window.__diygoApp.requestInfo(action, extra, timeout)
+ * returns the parsed info object and rejects when info.ok !== true.
+ */
+(function (global) {
+  'use strict'
+
+  // Android 13 WebView in the emulator predates Promise.withResolvers.
+  if (typeof Promise.withResolvers !== 'function') {
+    Promise.withResolvers = function () {
+      var resolve, reject
+      var promise = new Promise(function (res, rej) { resolve = res; reject = rej })
+      return { promise: promise, resolve: resolve, reject: reject }
+    }
+  }
+
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any !== 'function') {
+    AbortSignal.any = function (signals) {
+      var controller = new AbortController()
+      var list = Array.from(signals || [])
+      function cleanup() {
+        for (var signal of list) {
+          try { signal.removeEventListener('abort', onAbort) } catch (e) {}
+        }
+      }
+      function onAbort(event) {
+        cleanup()
+        controller.abort(event && event.target ? event.target.reason : undefined)
+      }
+      for (var signal of list) {
+        if (signal.aborted) {
+          controller.abort(signal.reason)
+          break
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      return controller.signal
+    }
+  }
+
+  if (!Array.prototype.toSorted) {
+    Object.defineProperty(Array.prototype, 'toSorted', {
+      configurable: true,
+      writable: true,
+      value: function (compareFn) { return Array.prototype.slice.call(this).sort(compareFn) }
+    })
+  }
+  if (!Array.prototype.toReversed) {
+    Object.defineProperty(Array.prototype, 'toReversed', {
+      configurable: true,
+      writable: true,
+      value: function () { return Array.prototype.slice.call(this).reverse() }
+    })
+  }
+  if (!Array.prototype.with) {
+    Object.defineProperty(Array.prototype, 'with', {
+      configurable: true,
+      writable: true,
+      value: function (index, value) {
+        var copy = Array.prototype.slice.call(this)
+        var at = index < 0 ? copy.length + index : index
+        if (at < 0 || at >= copy.length) throw new RangeError('Invalid index')
+        copy[at] = value
+        return copy
+      }
+    })
+  }
+
+  var nativePending = new Map()
+  var nativeSequence = 0
+  global.__dshInfoResult = function (id, ok, resultJson) {
+    var pending = nativePending.get(id)
+    if (!pending) return
+    nativePending.delete(id)
+    clearTimeout(pending.timer)
+    var value
+    try { value = JSON.parse(resultJson) } catch (error) { value = null }
+    if (ok) pending.resolve(value)
+    else {
+      var failure = value || {}
+      pending.reject(makeError(failure.message || 'info request failed', failure.code || 'info_failed', failure))
+    }
+  }
+
+  function requestInfoNative(action, extra, timeout) {
+    return new Promise(function (resolve, reject) {
+      if (!global.DiyGo || typeof global.DiyGo.requestInfo !== 'function') {
+        reject(makeError('DiyGo.requestInfo is unavailable', 'not_ready'))
+        return
+      }
+      nativeSequence += 1
+      var id = 'harness-info-' + Date.now() + '-' + nativeSequence
+      var ms = timeout || 30000
+      var pending = { resolve: resolve, reject: reject, timer: null }
+      pending.timer = setTimeout(function () {
+        if (!nativePending.has(id)) return
+        nativePending.delete(id)
+        reject(makeError('native info bridge timed out', 'native_bridge_timeout'))
+      }, ms + 8000)
+      nativePending.set(id, pending)
+      try {
+        global.DiyGo.requestInfo(id, action, JSON.stringify(extra || {}), ms)
+      } catch (error) {
+        clearTimeout(pending.timer)
+        nativePending.delete(id)
+        reject(error)
+      }
+    })
+  }
+
+  var FETCH_PATHS = [
+    '/api/file',
+    '/api/session/uploadFileBinary',
+    '/api/session.export',
+    '/api/session.markdown',
+    '/api/changes.summary',
+    '/api/changes.diff',
+    '/api/present.host',
+    '/api/session-hub/state',
+    '/api/session-hub/select',
+    '/api/session-hub/pause',
+    '/api/session-hub/say',
+    '/api/session-hub/room-create',
+    '/api/session-hub/room-rename',
+    '/api/session-hub/room-delete',
+    '/open-in-app/apps'
+  ]
+
+  function makeError(message, code, details) {
+    var error = new Error(message || 'DSH transport error')
+    error.code = code || 'preset_transport_error'
+    if (details) error.details = details
+    return error
+  }
+
+  function requestInfo(action, extra, timeout) {
+    var app = global.__diygoApp
+    if (app && typeof app.requestInfo === 'function') {
+      return Promise.resolve().then(function () {
+        return app.requestInfo(action, extra || {}, timeout || 30000)
+      })
+    }
+    // The full harness runs in a second WebView; MainActivity relays this call
+    // to the preserved preset WebView's __diygoApp.requestInfo implementation.
+    return requestInfoNative(action, extra, timeout)
+  }
+
+  function bytesToBase64(bytes) {
+    var binary = ''
+    var chunk = 0x8000
+    for (var i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+    }
+    return global.btoa(binary)
+  }
+
+  function base64ToBytes(base64) {
+    var binary = global.atob(base64 || '')
+    var bytes = new Uint8Array(binary.length)
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    return bytes
+  }
+
+  async function bodyToBytes(body) {
+    if (body == null) return undefined
+    if (typeof body === 'string') return new TextEncoder().encode(body)
+    if (body instanceof URLSearchParams) return new TextEncoder().encode(body.toString())
+    if (body instanceof Blob) return new Uint8Array(await body.arrayBuffer())
+    if (body instanceof ArrayBuffer) return new Uint8Array(body)
+    if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+    if (body && typeof body.getReader === 'function') {
+      var reader = body.getReader()
+      var chunks = []
+      var total = 0
+      while (true) {
+        var next = await reader.read()
+        if (next.done) break
+        var chunk = next.value instanceof Uint8Array ? next.value : new Uint8Array(next.value)
+        total += chunk.byteLength
+        if (total > 16 * 1024 * 1024) throw makeError('request body exceeds 16 MiB POC cap', 'body_too_large')
+        chunks.push(chunk)
+      }
+      var joined = new Uint8Array(total)
+      var offset = 0
+      for (var item of chunks) {
+        joined.set(item, offset)
+        offset += item.byteLength
+      }
+      return joined
+    }
+    throw makeError('unsupported fetch body type', 'unsupported_body')
+  }
+
+  function normalizePath(input) {
+    var raw = String(input || '')
+    var queryAt = raw.indexOf('?')
+    var query = queryAt >= 0 ? raw.slice(queryAt) : ''
+    var pathPart = queryAt >= 0 ? raw.slice(0, queryAt) : raw
+    var apiAt = pathPart.indexOf('/api/')
+    if (apiAt >= 0) return pathPart.slice(apiAt) + query
+    var pluginsAt = pathPart.indexOf('/plugins/')
+    if (pluginsAt >= 0) return pathPart.slice(pluginsAt) + query
+    var openInAppAt = pathPart.indexOf('/open-in-app/')
+    if (openInAppAt >= 0) return pathPart.slice(openInAppAt) + query
+    try {
+      var url = new URL(raw, global.location && global.location.href ? global.location.href : 'http://dsh.local/')
+      var parsedPath = url.pathname || '/'
+      var parsedApiAt = parsedPath.indexOf('/api/')
+      if (parsedApiAt >= 0) return parsedPath.slice(parsedApiAt) + (url.search || '')
+      var parsedPluginsAt = parsedPath.indexOf('/plugins/')
+      if (parsedPluginsAt >= 0) return parsedPath.slice(parsedPluginsAt) + (url.search || '')
+      var parsedOpenAt = parsedPath.indexOf('/open-in-app/')
+      if (parsedOpenAt >= 0) return parsedPath.slice(parsedOpenAt) + (url.search || '')
+      return parsedPath + (url.search || '')
+    } catch (error) {
+      return pathPart + query
+    }
+  }
+
+  function pathnameOf(pathWithQuery) {
+    return String(pathWithQuery).split('?', 1)[0]
+  }
+
+  function isWebFetchPath(pathWithQuery) {
+    var pathname = pathnameOf(pathWithQuery)
+    return FETCH_PATHS.indexOf(pathname) >= 0
+  }
+
+  function headersToObject(headers) {
+    var result = {}
+    if (!headers) return result
+    if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+      headers.forEach(function (value, name) { result[name] = value })
+      return result
+    }
+    if (Array.isArray(headers)) {
+      headers.forEach(function (pair) { if (pair && pair[0]) result[String(pair[0]).toLowerCase()] = String(pair[1]) })
+      return result
+    }
+    Object.keys(headers).forEach(function (name) {
+      result[name.toLowerCase()] = String(headers[name])
+    })
+    return result
+  }
+
+  function responseFromInfo(info) {
+    if (!info || typeof info.status !== 'number') {
+      throw makeError('webFetch response has no HTTP status', 'bad_fetch_response')
+    }
+    var bytes = base64ToBytes(info.bodyBase64)
+    return new Response(bytes, { status: info.status, headers: info.headers || {} })
+  }
+
+  function createPresetTransport(options) {
+    options = options || {}
+    var pollWaitMs = options.pollWaitMs == null ? 1000 : options.pollWaitMs
+
+    async function rpc(method, payload, rpcOptions) {
+      var info = await requestInfo('webRpc', {
+        method: method,
+        payload: payload || { args: {} },
+        timeoutMs: rpcOptions && rpcOptions.timeoutMs
+      }, rpcOptions && rpcOptions.timeoutMs ? rpcOptions.timeoutMs + 5000 : 35000)
+      return info.result
+    }
+
+    async function fetchTransport(input, init) {
+      init = init || {}
+      var path = normalizePath(input)
+      var method = String(init.method || 'GET').toUpperCase()
+      var bytes = await bodyToBytes(init.body)
+      var bodyText = bytes ? new TextDecoder().decode(bytes) : ''
+
+      // Connection RPC: api/<namespace>/<method> with client-request envelope.
+      if (method === 'POST' && bodyText) {
+        try {
+          var envelope = JSON.parse(bodyText)
+          if (envelope && envelope.type === 'client-request' && envelope.method) {
+            var info = await requestInfo('webRpc', {
+              method: envelope.method,
+              payload: envelope.payload,
+              timeoutMs: options.rpcTimeoutMs || 30000
+            }, (options.rpcTimeoutMs || 30000) + 5000)
+            var responseEnvelope = {
+              type: 'server-response',
+              rpcId: envelope.rpcId,
+              result: info.result
+            }
+            return new Response(JSON.stringify(responseEnvelope), {
+              status: 200,
+              headers: { 'content-type': 'application/json' }
+            })
+          }
+        } catch (error) {
+          if (error.code && error.code !== 'bad_frame') throw error
+          // Not a JSON client-request; continue to exact-route handling.
+        }
+      }
+
+      if (path.indexOf('/plugins/') === 0) {
+        var bundleInfo = await requestInfo('webBundle', { path: path }, 65000)
+        return responseFromInfo(bundleInfo)
+      }
+
+      if (isWebFetchPath(path)) {
+        var fetchInfo = await requestInfo('webFetch', {
+          path: path,
+          method: method,
+          headers: headersToObject(init.headers),
+          bodyBase64: bytes ? bytesToBase64(bytes) : undefined
+        }, options.fetchTimeoutMs || 60000)
+        return responseFromInfo(fetchInfo)
+      }
+
+      // HMR SSE and arbitrary /api routes are intentionally not tunneled.
+      return new Response('preset-transport: unsupported route ' + path, {
+        status: 501,
+        headers: { 'content-type': 'text/plain; charset=utf-8' }
+      })
+    }
+
+    async function* openStream(endpoint, payload, signal, uplink) {
+      var opened = await requestInfo('streamOpen', {
+        method: endpoint,
+        payload: payload || { args: {} }
+      }, 35000)
+      var streamId = opened.streamId
+      var afterSeq = 0
+      var terminal = false
+      var cancelled = false
+
+      function cancel() {
+        if (cancelled) return
+        cancelled = true
+        requestInfo('streamCancel', { streamId: streamId }, 10000).catch(function () {})
+      }
+
+      function onAbort() { cancel() }
+      if (signal) {
+        if (signal.aborted) cancel()
+        else signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      var uplinkTask = null
+      if (uplink && opened.uplink === true) {
+        uplinkTask = (async function () {
+          for await (var item of uplink) {
+            await requestInfo('streamSend', { streamId: streamId, value: item }, 30000)
+          }
+          await requestInfo('streamEnd', { streamId: streamId }, 30000)
+        })().catch(function (error) {
+          // The downlink consumer sees the cancellation/close; retain this as
+          // a console diagnostic until full uplink supervision is implemented.
+          console.warn('preset-transport uplink failed', error)
+        })
+      }
+
+      try {
+        while (true) {
+          var poll = await requestInfo('streamPoll', {
+            streamId: streamId,
+            afterSeq: afterSeq,
+            ackSeq: afterSeq,
+            maxEvents: 100,
+            waitMs: pollWaitMs
+          }, (options.pollTimeoutMs || 30000))
+          if (poll.gap) {
+            throw makeError('stream replay gap; snapshot/resume required', 'stream_gap', poll)
+          }
+          var events = poll.events || []
+          for (var event of events) {
+            if (Number.isSafeInteger(event.seq)) afterSeq = event.seq
+            if (event.kind === 'item') {
+              yield event.value
+            } else if (event.kind === 'error') {
+              var remoteError = event.error || {}
+              throw makeError(remoteError.message || 'Remote stream error', remoteError.code || 'remote_stream_error', remoteError.details)
+            } else if (event.kind === 'end' || event.done) {
+              terminal = true
+              return
+            }
+          }
+          if (poll.done) {
+            terminal = true
+            return
+          }
+        }
+      } catch (error) {
+        var streamErrors = global.__DSH_STREAM_ERRORS__ || (global.__DSH_STREAM_ERRORS__ = [])
+        streamErrors.push({ endpoint: endpoint, message: error && error.message, code: error && error.code, at: Date.now() })
+        if (streamErrors.length > 30) streamErrors.shift()
+        throw error
+      } finally {
+        if (signal) signal.removeEventListener('abort', onAbort)
+        if (!terminal) cancel()
+        // Do not await uplinkTask here: a blocked user iterator must not hold
+        // Host cancellation open. Full disposal remains a production TODO.
+      }
+    }
+
+    var localPluginCachePromise = null
+    function readLocalBundleText(url) {
+      return new Promise(function (resolve, reject) {
+        var xhr = new XMLHttpRequest()
+        xhr.open('GET', url, true)
+        xhr.overrideMimeType('text/plain; charset=utf-8')
+        xhr.onload = function () {
+          if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.responseText)
+          else reject(makeError('local bundle HTTP ' + xhr.status, 'local_bundle_http'))
+        }
+        xhr.onerror = function () { reject(makeError('local bundle unavailable', 'local_bundle_unavailable')) }
+        xhr.send()
+      })
+    }
+    function localPluginCache() {
+      if (!localPluginCachePromise) {
+        localPluginCachePromise = (async function () {
+          try {
+            if (!global.document) return null
+            var url = new URL('plugin-cache/index.json', global.document.baseURI).href
+            var text = await readLocalBundleText(url)
+            return JSON.parse(text)
+          } catch (error) { return null }
+        })()
+      }
+      return localPluginCachePromise
+    }
+    async function localPluginBundleCode(path) {
+      if (path.indexOf('/plugins/') !== 0) return null
+      var map = await localPluginCache()
+      if (!map || typeof map[path] !== 'string') return null
+      try {
+        var url = new URL('plugin-cache/' + map[path], global.document.baseURI).href
+        return await readLocalBundleText(url)
+      } catch (error) { return null }
+    }
+    async function loadBundle(input) {
+      var path = normalizePath(input)
+      var code = await localPluginBundleCode(path)
+      if (code == null) {
+        var info = await requestInfo('webBundle', { path: path }, 65000)
+        code = new TextDecoder().decode(base64ToBytes(info.bodyBase64))
+      }
+      var document = global.document
+      if (!document) throw makeError('document unavailable for bundle execution', 'no_document')
+      var script = document.createElement('script')
+      script.type = 'text/javascript'
+      script.text = code
+      if (typeof script.setAttribute === 'function') {
+        script.setAttribute('data-dsh-transport-bundle', pathnameOf(path).slice(0, 160))
+      }
+      var parent = document.head || document.documentElement
+      parent.appendChild(script)
+      if (script.parentNode) script.parentNode.removeChild(script)
+    }
+
+    return {
+      // Direct helper for tests/adapters. The DSH Connection takes the
+      // fetch/openStream hooks below and creates its own rpc carrier. Do not
+      // expose this helper as `rpc`: that hook must be an object with call(),
+      // not a function.
+      rpcCall: rpc,
+      fetch: fetchTransport,
+      openStream: openStream,
+      loadBundle: loadBundle,
+      resolveAsset: options.resolveAsset || function (reference) { return reference },
+      ownsHost: options.ownsHost === true
+    }
+  }
+
+  function install(options) {
+    var transport = createPresetTransport(options)
+    global.__DSH_TRANSPORT__ = transport
+    return transport
+  }
+
+  function installGlobalFetch(transport) {
+    var original = global.fetch ? global.fetch.bind(global) : null
+    if (!original) throw makeError('global fetch unavailable', 'no_fetch')
+    global.fetch = function (input, init) {
+      var normalizedFetchPath = normalizePath(input)
+      if (isWebFetchPath(normalizedFetchPath) || normalizedFetchPath.indexOf('/plugins/') === 0) return transport.fetch(input, init)
+      return original(input, init)
+    }
+    return function restore() { global.fetch = original }
+  }
+
+  global.DshPresetTransport = {
+    create: createPresetTransport,
+    install: install,
+    installGlobalFetch: installGlobalFetch,
+    _internal: { normalizePath: normalizePath, isWebFetchPath: isWebFetchPath }
+  }
+})(typeof window !== 'undefined' ? window : globalThis)
+</script>
+<script>
+try {
+  DshPresetTransport.install({ ownsHost: true, pollWaitMs: 1000 });
+  var __dshTransport = window.__DSH_TRANSPORT__;
+  DshPresetTransport.installGlobalFetch(__dshTransport);
+  window.__DSH_FILE_UPLOAD__ = {
+    fetch: function (input, init) { return __dshTransport.fetch(input, init); }
+  };
+  window.__DSH_LOCALE__ = {
+    read: async function () {
+      var preference = null;
+      try {
+        var described = await __dshTransport.rpcCall('settings/describe', { args: {} });
+        var namespaces = described && described.value && described.value.namespaces || [];
+        var locale = namespaces.find(function (entry) { return entry && entry.ns === 'settings.locale'; });
+        preference = locale && locale.value && locale.value.preference || null;
+      } catch (error) { /* default to zh-CN below */ }
+      return { languages: ['zh-CN', 'zh'], preference: preference };
+    },
+    onChange: function (locale) {
+      try { localStorage.setItem('diygo.harness.locale', String(locale)); } catch (error) {}
+    }
+  };
+} catch (error) {
+  console.error('harness transport install failed', error);
+}
+</script><base href="./"><style>:root{color-scheme:light}body{background-color:#fff;--dsh-boot-bg:#fff}@media(prefers-color-scheme:dark){:root{color-scheme:dark}body{background-color:#151517;--dsh-boot-bg:#151517}}</style><script>globalThis["__DSH_CONTACT_CONFIG__"] = {"contactFormUrl":"https://trtgsjkv6r.feishu.cn/share/base/form/shrcnlCoGElW7MQznGy9r3YYXcg?hide_uid=1&hide_device_info=1&hide_harness_version=1","contactSource":""}</script><script>globalThis["__DSH_ACCOUNT_NOTIFICATIONS_CONFIG__"] = {"notificationPollIntervalMs":600000}</script><script>(()=>{
+const pendingQueue=[]
+window.__ModuleLoader__={
+  mode:"queue",
+  pendingQueue,
+  load(registration){pendingQueue.push(registration)},
+  create(options){
+    if(this.mode!=="queue")throw new Error("client-modules: window.__ModuleLoader__.create called after module-system boot")
+    const index=pendingQueue.findIndex(registration=>registration.id==="@deepseek-ai/dsh-client-modules")
+    const registration=pendingQueue[index]
+    if(registration===undefined)throw new Error("client-modules: HTML did not preload @deepseek-ai/dsh-client-modules/client.js")
+    pendingQueue.splice(index,1)
+    const exports=registration.factory(specifier=>{
+      throw new Error('client-modules: @deepseek-ai/dsh-client-modules/client.js requested external "'+specifier+'" before the module system existed')
+    })
+    if(typeof exports!=="object"||exports===null||typeof exports.createClientModuleSystem!=="function"||typeof exports.apply!=="function"){
+      throw new Error("client-modules: @deepseek-ai/dsh-client-modules/client.js did not export the bootstrap module face")
+    }
+    return exports.createClientModuleSystem(this,{id:registration.id,exports},options)
+  }
+}
+})()</script><script>
+window.__ModuleLoader__.load({id:`@deepseek-ai/dsh-client-modules`,factory:require=>{var module={exports:{}};var exports=module.exports;Object.defineProperty(exports,Symbol.toStringTag,{value:`Module`});function optionalStringArray(subject,field,value){if(value===void 0)return void 0;if(!Array.isArray(value)||value.some(item=>typeof item!==`string`))throw new Error(`client-modules: ${subject} ${field} must be a string array`);return value}function parseDshClient(pkgName,value){if(value===void 0)return void 0;if(typeof value!==`object`||value===null)throw new Error(`client-modules: ${pkgName} has a non-object dsh.client declaration`);const decl=value;if(typeof decl.platform!==`string`)throw new Error(`client-modules: ${pkgName} dsh.client.platform must be a string`);const inject=optionalStringArray(pkgName,`dsh.client.inject`,decl.inject);const external=optionalStringArray(pkgName,`dsh.client.external`,decl.external);if(decl.immediately!==void 0&&typeof decl.immediately!==`boolean`)throw new Error(`client-modules: ${pkgName} dsh.client.immediately must be a boolean`);return{platform:decl.platform,...inject!==void 0?{inject}:{},...external!==void 0?{external}:{},...decl.immediately!==void 0?{immediately:decl.immediately}:{}}}function exactPackageSpecifier(specifier){if(specifier.startsWith(`@`)){const parts=specifier.split(`/`);return parts.length===2&&parts.every(Boolean)?specifier:void 0}return specifier.length>0&&!specifier.includes(`/`)&&!specifier.includes(`:`)?specifier:void 0}function stripClientSuffix(spec){return spec.endsWith(`/client`)?spec.slice(0,-7):spec}function parseBootManifest(wire){if(typeof wire!==`object`||wire===null)throw new Error(`client-modules: window.__DSH_BOOT__ is missing or not an object`);const graph=wire;if(typeof graph.rev!==`string`)throw new Error(`client-modules: boot manifest rev must be a string`);const release=decodeRelease(graph.release);if(release===null)throw new Error(`client-modules: boot manifest release must carry a string version and an optional string commit`);if(!Array.isArray(graph.entries))throw new Error(`client-modules: boot manifest entries must be an array`);if(!Array.isArray(graph.batches))throw new Error(`client-modules: boot manifest batches must be an array`);const moduleFields=[];const plugins=[];const seenEntryIds=new Set;for(const value of graph.entries){if(typeof value!==`object`||value===null)throw new Error(`client-modules: boot manifest entry is not an object`);const row=value;const where=typeof row.id===`string`?`"${row.id}"`:JSON.stringify(row);if(typeof row.id!==`string`||typeof row.url!==`string`||typeof row.rev!==`string`)throw new Error(`client-modules: boot manifest entry ${where} must carry string id/url/rev`);if(seenEntryIds.has(row.id))throw new Error(`client-modules: duplicate graph entry "${row.id}"`);seenEntryIds.add(row.id);const subject=`boot manifest entry ${where}`;const inject=optionalStringArray(subject,`inject`,row.inject);const external=optionalStringArray(subject,`external`,row.external);if(row.immediately!==void 0&&typeof row.immediately!==`boolean`)throw new Error(`client-modules: boot manifest entry ${where} immediately must be a boolean`);moduleFields.push({id:row.id,url:row.url,rev:row.rev,inject:inject===void 0?[]:[...inject],external:external===void 0?[]:[...external]});plugins.push({id:row.id,inject:inject===void 0?[]:[...inject],immediately:row.immediately===true})}const entryIds=new Set(moduleFields.map(row=>row.id));const initialUrls=new Map;const batchUrls=new Set;for(const value of graph.batches){if(typeof value!==`object`||value===null)throw new Error(`client-modules: boot manifest batch is not an object`);const batch=value;const phase=batch.phase;if(phase!==`bootstrap`&&phase!==`application`)throw new Error(`client-modules: boot manifest batch phase must be "bootstrap" or "application", received ${JSON.stringify(phase)}`);if(typeof batch.url!==`string`||typeof batch.rev!==`string`)throw new Error(`client-modules: boot manifest ${phase} batch must carry string url/rev`);if(batchUrls.has(batch.url))throw new Error(`client-modules: boot manifest carries duplicate batch URL ${JSON.stringify(batch.url)}`);batchUrls.add(batch.url);const entries=optionalStringArray(`boot manifest ${phase} batch`,`entries`,batch.entries);if(entries===void 0||entries.length===0)throw new Error(`client-modules: boot manifest ${phase} batch entries must be a non-empty string array`);for(const id of entries){if(!entryIds.has(id))throw new Error(`client-modules: boot manifest ${phase} batch names unknown entry "${id}"`);if(initialUrls.has(id))throw new Error(`client-modules: boot manifest entry "${id}" belongs to more than one batch`);initialUrls.set(id,batch.url)}}const modules=moduleFields.map(row=>{const initialUrl=initialUrls.get(row.id);if(initialUrl===void 0)throw new Error(`client-modules: boot manifest entry "${row.id}" belongs to no initial-load batch`);return{...row,initialUrl}});return{rev:graph.rev,...release===void 0?{}:{release},modules,plugins}}function decodeRelease(value){if(value===void 0)return void 0;const release=typeof value===`object`&&value!==null?value:void 0;const commit=release?.commit;if(release===void 0||typeof release.version!==`string`||commit!==void 0&&typeof commit!==`string`)return null;return{version:release.version,...commit===void 0?{}:{commit}}}function readRelease(wire){if(typeof wire!==`object`||wire===null)return void 0;return decodeRelease(wire.release)??void 0}function notifySubscribers(listeners,label){for(const listener of[...listeners])try{listener()}catch(error){console.error(`client-modules: ${label} subscriber failed`,error)}}function sameRelease(left,right){return left?.version===right?.version&&left?.commit===right?.commit}function describeRelease(release){return release===void 0?`none`:JSON.stringify(release)}var ReleaseChangeGate=class{page;change={getSnapshot:()=>this.snapshot,subscribe:listener=>{this.listeners.add(listener);return()=>{this.listeners.delete(listener)}}};snapshot;listeners=new Set;host;dismissed;constructor(page){this.page=page;this.host=page}get matches(){return sameRelease(this.host,this.page)}observe(release){const previous=this.host;this.host=release;if(this.matches||this.dismissed!==void 0&&sameRelease(release,this.dismissed.release)){if(this.snapshot!==void 0)this.publish(void 0)}else if(this.snapshot===void 0||!sameRelease(this.snapshot.host,release)){console.warn(`client-modules: Host release changed from ${describeRelease(previous)} to ${describeRelease(release)}; plugin updates pause until this page reloads`);this.publish({page:this.page,previous,host:release})}return this.matches}dismiss(){if(this.snapshot===void 0)return;this.dismissed={release:this.host};this.publish(void 0)}publish(snapshot){this.snapshot=snapshot;notifySubscribers(this.listeners,`release change`)}};async function tearDownEntryFiber(entry){const fiber=entry.fiber;if(fiber===void 0)return;const runtime=fiber.runtime;if(runtime!==null)entry.ctx.registry.delete(runtime.callback);while(fiber.inertia!==void 0)await fiber.inertia;delete entry.fiber}function removeOwnedStyles(id){if(typeof document===`undefined`)return;for(const el of document.querySelectorAll(`style[data-plugin]`))if(el.getAttribute(`data-plugin`)===id)el.remove()}const ACTIVE=2;const FAILED=3;function entryTargets(manifest){return JSON.stringify(manifest.modules.map(row=>[row.id,row.rev,row.inject,row.external]))}var ClientEntries=class{modules;index;state={getSnapshot:()=>this.snapshot,subscribe:listener=>{this.listeners.add(listener);return()=>{this.listeners.delete(listener)}}};snapshot={syncing:false,failures:[]};listeners=new Set;release;managed=new Map;revisions=new Map;loader;queue=Promise.resolve();desired;generation=0;stopped=false;constructor(modules,index){this.modules=modules;this.index=index;this.desired=modules.manifest;this.release=new ReleaseChangeGate(modules.manifest.release)}get releaseChange(){return this.release.change}dismissRelease(){this.release.dismiss()}start(loader,manifest){if(this.loader!==void 0)throw new Error(`client-modules: entries already started`);this.loader=loader;this.desired=manifest;loader.ctx.effect(()=>()=>{this.stopped=true;this.generation++;return this.queue},`client-modules: entry reconciliation`);return this.enqueue(async()=>{await Promise.all(this.desired.plugins.map(async({id})=>{await this.create(loader,id).catch(error=>{loader.ctx.logger.error(error)})}));await loader.await();for(const row of this.modules.manifest.modules)this.revisions.set(row.id,row.rev)})}sync(graph){if(!this.release.observe(readRelease(graph)))return Promise.resolve();const manifest=parseBootManifest(graph);if(entryTargets(manifest)!==entryTargets(this.desired))this.generation++;this.desired=manifest;const generation=this.generation;return this.enqueue(()=>this.reconcile(generation))}retry(){const generation=++this.generation;return this.enqueue(()=>this.reconcile(generation))}reload(id,rev){if(!this.release.matches)return Promise.resolve();this.desired={...this.desired,modules:this.desired.modules.map(row=>row.id===id?{...row,rev}:row)};return this.enqueue(async()=>{const desired=this.desired.modules.find(row=>row.id===id);if(this.stopped||desired===void 0)return;const entry=this.managed.get(id);if(entry===void 0){this.modules.invalidate(id,desired.rev);removeOwnedStyles(id);await this.reconcile(this.generation);return}if(this.revisions.get(id)===rev)return;this.publish({syncing:true,failures:this.snapshot.failures.filter(failure=>failure.id!==id)});await this.replace(entry,id,rev,this.generation);this.publish({syncing:false,failures:this.snapshot.failures})},id)}publish(snapshot){this.snapshot=snapshot;notifySubscribers(this.listeners,`synchronization`)}enqueue(task,subject=`graph`){const run=this.queue.then(task);this.queue=run.then(()=>void 0,error=>{this.publish({syncing:false,failures:[...this.snapshot.failures.filter(failure=>failure.id!==subject),{id:subject,message:String(error)}]})});return run}current(generation){return!this.stopped&&generation===this.generation}async create(loader,id){const options={name:id};const entryId=loader.ensureId(options);try{await loader.create(options)}finally{this.managed.set(id,loader.resolve(entryId))}}async replace(entry,id,rev,generation){this.index.invalidateForReplacement(id,rev);await this.modules.prefetch(id);if(!this.current(generation))return;await tearDownEntryFiber(entry);removeOwnedStyles(id);if(!this.current(generation))return;await this.modules.import(id,``,{});if(!this.current(generation))return;await entry.refresh();await entry.fiber?.await();if(entry.fiber===void 0)throw new Error(`client-modules: ${id} import failed (see console)`);this.revisions.set(id,rev)}async reconcile(generation){if(!this.current(generation))return;const loader=this.loader;if(loader===void 0)throw new Error(`client-modules: entries have not started`);const manifest=this.desired;this.publish({syncing:true,failures:[]});const failures=[];this.index.update(manifest,this.managed.keys());const wanted=new Set(manifest.plugins.map(row=>row.id));for(const[id,entry]of this.managed){if(wanted.has(id))continue;const fiber=entry.fiber;loader.remove(entry.id);this.managed.delete(id);this.revisions.delete(id);while(fiber?.inertia!==void 0)await fiber.inertia}for(const row of manifest.modules){if(!this.current(generation))break;try{const entry=this.managed.get(row.id);if(entry===void 0){await this.modules.prefetch(row.id);if(!this.current(generation))break;await this.modules.import(row.id,``,{});if(!this.current(generation))break;await this.create(loader,row.id);this.revisions.set(row.id,row.rev)}else if(this.revisions.get(row.id)!==row.rev)await this.replace(entry,row.id,row.rev,generation);else if(entry.fiber===void 0)await this.replace(entry,row.id,row.rev,generation);else if(entry.fiber.state===FAILED)await entry.fiber.update(entry.options.config,true)}catch(error){failures.push({id:row.id,message:String(error)})}}await loader.await();for(const[id,entry]of this.managed){if(failures.some(failure=>failure.id===id))continue;if(entry.fiber?.state===ACTIVE)continue;try{if(entry.fiber===void 0)throw new Error(`client-modules: ${id} import failed (see console)`);await entry.fiber.await();failures.push({id,message:`client-modules: ${id} is waiting for activation`})}catch(error){failures.push({id,message:String(error)})}}this.index.prune([...loader.entries()].map(entry=>entry.options.name));if(this.current(generation))this.publish({syncing:false,failures})}};const defaultLoadBundle=url=>new Promise((resolve,reject)=>{const el=document.createElement(`script`);el.async=true;el.src=url;el.addEventListener(`load`,()=>{el.remove();resolve()},{once:true});el.addEventListener(`error`,()=>{el.remove();reject(new Error(`client-modules: bundle script ${url} failed to load`))},{once:true});document.head.append(el)});function atRevision(url,rev){if(!/[?&]rev=[^&#]*/.test(url))throw new Error(`client-modules: bundle URL ${url} has no revision`);return url.replace(/([?&]rev=)[^&#]*/,`$1${encodeURIComponent(rev)}`)}const CLIENT_CHUNK=/^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/;function describeError(error){return error instanceof Error?error.message:String(error)}function chunkId(ownerId,fileName){return`${ownerId}/${fileName}`}function chunkUrl(row,fileName,rev){const url=atRevision(row.url,rev);const resourceStart=url.indexOf(`/??`);const revisionStart=url.indexOf(`&rev=`,resourceStart+3);if((resourceStart<0||revisionStart<0?void 0:url.slice(resourceStart+3,revisionStart))!==`${row.id}/client.js`)throw new Error(`client-modules: cannot resolve chunk ${JSON.stringify(fileName)} from bundle URL ${url}`);return`${url.slice(0,resourceStart)}/${row.id}/${fileName}?${url.slice(revisionStart+1)}`}const untaggedStyles=()=>typeof document===`undefined`?new Set:new Set(document.querySelectorAll(`style:not([data-plugin])`));const claimStyles=(id,before)=>{if(typeof document===`undefined`)return[];for(const el of untaggedStyles())if(!before.has(el))el.setAttribute(`data-plugin`,id);const owned=[];for(const el of document.querySelectorAll(`style[data-plugin=${JSON.stringify(id)}]`))owned.push(el.getAttribute(`data-plugin-css`)??id);return owned};var ClientModuleSystem=class{version=`client`;manifest;entries;loadCache=new Map;seed;factories=new Map;bootstrapIds=new Set;pendingArrival=new Map;generations=new Map;reloadTargets=new Map;materializing=new Set;graphRows=new Map;loadBundle;resolveAsset;importErrors=new Map;failedBundleUrls=new Set;executedBundleUrls=new Set;constructor(options){this.manifest=options.manifest;this.entries=new ClientEntries(this,{update:(manifest,managed)=>{this.updateManifest(manifest,managed)},invalidateForReplacement:(id,rev)=>{if(this.bootstrapIds.has(id))throw new Error(`client-modules: replacing bootstrap module ${id} requires a page reload`);this.invalidate(id,rev)},prune:roots=>{this.prune(roots)}});this.seed=new Map(Object.entries(options.staticModules));this.loadBundle=options.loadBundle??defaultLoadBundle;this.resolveAsset=options.resolveAsset??(reference=>reference);for(const row of options.manifest.modules)this.graphRows.set(row.id,row);const bootstrapId=stripClientSuffix(options.bootstrapModule.id);this.bootstrapIds.add(bootstrapId);this.loadCache.set(bootstrapId,{id:bootstrapId,exports:options.bootstrapModule.exports,styles:[],edges:new Set});const target=options.registrationTarget;if(target.mode!==`queue`)throw new Error(`client-modules: window.__ModuleLoader__.create called after module-system boot`);const pending=target.pendingQueue.splice(0);target.mode=`live`;target.load=registration=>{this.register(registration)};for(const registration of pending)target.load(registration)}register(registration){const ownerId=stripClientSuffix(registration.id);if(registration.chunk!==void 0&&!CLIENT_CHUNK.test(registration.chunk))throw new Error(`client-modules: invalid package-local chunk ${JSON.stringify(registration.chunk)}`);const id=registration.chunk===void 0?ownerId:chunkId(ownerId,registration.chunk);if(this.bootstrapIds.has(id)||this.factories.has(id)){const registrationName=registration.chunk===void 0?registration.id:id;throw new Error(`client-modules: duplicate factory registration for "${registrationName}" (bundle executed twice without invalidate?)`)}this.factories.set(id,{factory:registration.factory,rev:this.reloadTargets.get(ownerId)?.rev??this.graphRows.get(ownerId)?.rev})}loadShared(url){let transport=this.pendingArrival.get(url);if(transport===void 0){transport=this.loadBundle(url).then(()=>{this.executedBundleUrls.add(url)}).finally(()=>{this.pendingArrival.delete(url)});this.pendingArrival.set(url,transport)}return transport}async arrive(row){const{id}=row;if(this.loadCache.has(id)||this.factories.has(id))return;const reload=this.reloadTargets.get(id);const preferred=reload?.url??row.initialUrl;const fallback=reload===void 0&&row.url!==preferred?row.url:void 0;const failures=[];const attempt=async url=>{try{await this.loadShared(url)}catch(error){failures.push(`${url}: ${describeError(error)}`);return`transport-failed`}if(this.factories.has(id))return`registered`;failures.push(`${url}: loaded without registering "${id}" via __ModuleLoader__.load`);return`not-registered`};let outcome=`transport-failed`;if(this.failedBundleUrls.has(preferred))failures.push(`${preferred}: skipped after an earlier failure of this bundle`);else if(fallback!==void 0&&this.executedBundleUrls.has(preferred)){failures.push(`${preferred}: already executed without registering "${id}"`);outcome=`not-registered`;this.failedBundleUrls.add(preferred)}else{outcome=await attempt(preferred);if(outcome===`transport-failed`)outcome=await attempt(preferred);if(outcome!==`registered`&&fallback!==void 0)this.failedBundleUrls.add(preferred)}if(outcome!==`registered`&&fallback!==void 0)outcome=await attempt(fallback);if(outcome!==`registered`)throw new Error(`client-modules: could not load "${id}": ${failures.join(`; `)}`);if(reload!==void 0&&this.reloadTargets.get(id)===reload)this.reloadTargets.delete(id)}async arriveGraphRow(row,open=[],visited=new Set){const cycleStart=open.indexOf(row.id);if(cycleStart!==-1)throw new Error(`client-modules: module arrival cycle ${[...open.slice(cycleStart),row.id].join(` -> `)} (the host must reject this graph before serving it)`);if(visited.has(row.id))return;visited.add(row.id);const next=[...open,row.id];for(const request of row.external){const id=stripClientSuffix(request);if(this.seed.has(request)||this.loadCache.has(id))continue;const dependency=this.graphRows.get(id);if(dependency!==void 0)await this.arriveDependency(row.id,dependency,next,visited)}for(const packageName of row.inject){const dependency=this.graphRows.get(packageName);if(dependency!==void 0)await this.arriveDependency(row.id,dependency,[],visited)}await this.arrive(row)}async arriveDependency(consumerId,dependency,open,visited){try{await this.arriveGraphRow(dependency,open,visited)}catch(error){throw new Error(`client-modules: "${consumerId}" not loaded because dependency "${dependency.id}" failed: ${describeError(error)}`,{cause:error})}}materialize(id,ownerId=id){const existing=this.loadCache.get(id);if(existing!==void 0)return existing;const registered=this.factories.get(id);if(registered===void 0)throw new Error(`client-modules: no registered factory for "${id}"`);if(this.materializing.has(id))throw new Error(`client-modules: require cycle through "${id}" (factory-form CJS cannot deliver partial exports)`);this.materializing.add(id);const before=untaggedStyles();try{const edges=new Set;const record={id,exports:registered.factory(this.makeRequire(ownerId,edges)),styles:claimStyles(ownerId,before),edges};this.loadCache.set(id,record);return record}catch(error){claimStyles(ownerId,before);removeOwnedStyles(ownerId);throw error}finally{this.materializing.delete(id)}}makeRequire(ownerId,edges){const require=spec=>{edges.add(spec);if(this.seed.has(spec))return this.seed.get(spec);const id=stripClientSuffix(spec);const record=this.loadCache.get(id);if(record!==void 0)return record.exports;if(this.factories.has(id))return this.materialize(id).exports;throw new Error(`client-modules: require("${spec}") missed the module table — not a platform seed word, not a materialized module, and no registered package factory (a build-time externals drift, or a dynamic dependency that did not arrive)`)};require.asset=reference=>this.resolveAsset(reference);require.async=async spec=>{edges.add(spec);if(!spec.startsWith(`./`))return await this.import(spec);const fileName=spec.slice(2);if(!CLIENT_CHUNK.test(fileName))throw new Error(`client-modules: invalid relative chunk request ${JSON.stringify(spec)}`);return await this.importChunk(ownerId,fileName)};return require}async importChunk(ownerId,fileName){const id=chunkId(ownerId,fileName);const existing=this.loadCache.get(id);if(existing!==void 0)return existing.exports;if(!this.factories.has(id)){const generation=this.generations.get(ownerId)??0;const row=this.graphRows.get(ownerId);if(row===void 0)throw new Error(`client-modules: chunk owner "${ownerId}" is not a boot graph entry`);const url=chunkUrl(row,fileName,this.factories.get(ownerId)?.rev??this.reloadTargets.get(ownerId)?.rev??row.rev);let transport=this.pendingArrival.get(url);if(transport===void 0){transport=this.loadBundle(url).finally(()=>{this.pendingArrival.delete(url)});this.pendingArrival.set(url,transport)}await transport;if((this.generations.get(ownerId)??0)!==generation){this.factories.delete(id);this.loadCache.delete(id);return await this.importChunk(ownerId,fileName)}if(!this.factories.has(id))throw new Error(`client-modules: bundle ${url} loaded without registering "${id}" via __ModuleLoader__.load`)}return this.materialize(id,ownerId).exports}async import(specifier){if(this.seed.has(specifier))return this.seed.get(specifier);const id=stripClientSuffix(specifier);const existing=this.loadCache.get(id);if(existing!==void 0)return existing.exports;const row=this.graphRows.get(id);if(row===void 0){if(this.factories.has(id))return this.materialize(id).exports;throw new Error(`client-modules: cannot resolve "${specifier}" — not a seed word, not a materialized module, and not a row in the boot graph (the runtime mirror of the bundle purity gate)`)}return this.recordingImportError(id,async()=>{await this.arriveGraphRow(row);return this.materialize(id).exports})}async prefetch(id){const normalized=stripClientSuffix(id);if(this.loadCache.has(normalized))return;const row=this.graphRows.get(normalized);if(row===void 0)throw new Error(`client-modules: prefetch("${id}") — not a graph entry`);await this.recordingImportError(normalized,()=>this.arriveGraphRow(row))}importError(id){return this.importErrors.get(stripClientSuffix(id))}async recordingImportError(id,operation){try{const result=await operation();this.importErrors.delete(id);return result}catch(error){this.importErrors.set(id,error instanceof Error?error:new Error(describeError(error)));throw error}}updateManifest(manifest,managed){for(const id of this.bootstrapIds)if(this.manifest.modules.some(row=>row.id===id)&&!manifest.modules.some(row=>row.id===id))throw new Error(`client-modules: removing bootstrap module ${id} requires a page reload`);const owned=new Set(managed);for(const row of manifest.modules){this.graphRows.set(row.id,{...row,initialUrl:row.url});const cachedRevision=this.factories.get(row.id)?.rev??this.reloadTargets.get(row.id)?.rev;if(!owned.has(row.id)&&cachedRevision!==void 0&&cachedRevision!==row.rev){this.invalidate(row.id,row.rev);removeOwnedStyles(row.id)}}this.manifest=manifest}prune(roots){const retained=new Set(this.bootstrapIds);const visit=specifier=>{const id=stripClientSuffix(specifier);if(retained.has(id))return;retained.add(id);const row=this.graphRows.get(id);for(const request of[...row?.external??[],...row?.inject??[],...this.loadCache.get(id)?.edges??[]])visit(request)};for(const row of this.manifest.modules)visit(row.id);for(const id of roots)visit(id);for(const id of this.graphRows.keys()){if(retained.has(id))continue;this.graphRows.delete(id);this.invalidate(id);removeOwnedStyles(id)}}invalidate(id,rev){const normalized=stripClientSuffix(id);if(this.bootstrapIds.has(normalized))return;this.importErrors.delete(normalized);this.generations.set(normalized,(this.generations.get(normalized)??0)+1);const row=this.graphRows.get(normalized);if(row!==void 0){const revision=rev??row.rev;this.reloadTargets.set(normalized,{url:atRevision(row.url,revision),rev:revision})}else this.reloadTargets.delete(normalized);for(const key of this.factories.keys())if(key===normalized||key.startsWith(`${normalized}/client.`))this.factories.delete(key);for(const key of this.loadCache.keys())if(key===normalized||key.startsWith(`${normalized}/client.`))this.loadCache.delete(key)}};function createClientModuleSystem(target,bootstrapModule,options){return new ClientModuleSystem({manifest:parseBootManifest(options.boot),staticModules:options.staticModules,registrationTarget:target,bootstrapModule,...options.loadBundle===void 0?{}:{loadBundle:options.loadBundle},...options.resolveAsset===void 0?{}:{resolveAsset:options.resolveAsset}})}const inject=[`loader`];function apply(ctx){const modules=ctx.loader.internal;if(modules?.version!==`client`)throw new Error(`client-modules: the Loader has no client module system`);ctx.reflect.provide(`modules`,modules)}exports.ClientModuleSystem=ClientModuleSystem;exports.apply=apply;exports.createClientModuleSystem=createClientModuleSystem;exports.exactPackageSpecifier=exactPackageSpecifier;exports.inject=inject;exports.parseBootManifest=parseBootManifest;exports.parseDshClient=parseDshClient;exports.stripClientSuffix=stripClientSuffix;exports.tearDownEntryFiber=tearDownEntryFiber;return module.exports}});
+;
+//# sourceMappingURL=??@deepseek-ai/dsh-client-modules/client.js.map&rev=7bf74a5f7ed7
+</script><script>globalThis["__DSH_BOOT__"] = {"rev":"78e121d80396","release":{"version":"0.2.2-rc.5","commit":"3f85d88"},"entries":[{"id":"@deepseek-ai/dsh-api-gateway","url":"plugins/??@deepseek-ai/dsh-api-gateway/client.js&rev=6443369909a9","rev":"6443369909a9","inject":["@deepseek-ai/dsh-typert-registry","@deepseek-ai/dsh-client-connection"],"immediately":true},{"id":"@deepseek-ai/dsh-client-ui-file-actions","url":"plugins/??@deepseek-ai/dsh-client-ui-file-actions/client.js&rev=94dc2c27da23","rev":"94dc2c27da23","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-context-menu","@deepseek-ai/dsh-api-workspace-files","@deepseek-ai/dsh-api-session-controller"]},{"id":"@deepseek-ai/dsh-client-ui-context-menu","url":"plugins/??@deepseek-ai/dsh-client-ui-context-menu/client.js&rev=86d77a9dda8f","rev":"86d77a9dda8f","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-shortcuts"]},{"id":"@deepseek-ai/dsh-client-ui-open-in-app","url":"plugins/??@deepseek-ai/dsh-client-ui-open-in-app/client.js&rev=469f929f036b","rev":"469f929f036b","inject":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-shortcuts","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-sidebar-documentpreview","@deepseek-ai/dsh-client-ui-context-menu","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-api-workspace-files","@deepseek-ai/dsh-client-ui-workspace"]},{"id":"@deepseek-ai/dsh-api-job-controller","url":"plugins/??@deepseek-ai/dsh-api-job-controller/client.js&rev=bbb1faadf344","rev":"bbb1faadf344","inject":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-client-connection"],"external":["@deepseek-ai/dsh-api-gateway/client"]},{"id":"@deepseek-ai/dsh-api-terminal-controller","url":"plugins/??@deepseek-ai/dsh-api-terminal-controller/client.js&rev=c8fbcbb5dea4","rev":"c8fbcbb5dea4","inject":["@deepseek-ai/dsh-api-gateway"],"external":["@deepseek-ai/dsh-api-gateway/client"]},{"id":"@deepseek-ai/dsh-api-workspace-files","url":"plugins/??@deepseek-ai/dsh-api-workspace-files/client.js&rev=d41c043e5ca1","rev":"d41c043e5ca1","inject":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-client-resources"]},{"id":"@deepseek-ai/dsh-client-ui-settings-account","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-account/client.js&rev=167dc732c926","rev":"167dc732c926","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-theme"]},{"id":"@deepseek-ai/dsh-client-ui-account-notifications","url":"plugins/??@deepseek-ai/dsh-client-ui-account-notifications/client.js&rev=e56b470ab2fc","rev":"e56b470ab2fc","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-settings-account"]},{"id":"@deepseek-ai/dsh-client-hmr","url":"plugins/??@deepseek-ai/dsh-client-hmr/client.js&rev=06dee4c777d4","rev":"06dee4c777d4","inject":["@deepseek-ai/dsh-client-modules"],"immediately":true},{"id":"@deepseek-ai/dsh-client-modules","url":"plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=15b051021e3c","rev":"15b051021e3c","inject":[],"immediately":true},{"id":"@deepseek-ai/dsh-cordis-client-runner","url":"plugins/??@deepseek-ai/dsh-cordis-client-runner/client.js&rev=84bbecb37b9f","rev":"84bbecb37b9f","inject":["@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-modules","@deepseek-ai/dsh-client-ui-theme"]},{"id":"@deepseek-ai/dsh-client-ui-theme","url":"plugins/??@deepseek-ai/dsh-client-ui-theme/client.js&rev=33047f785442","rev":"33047f785442","inject":["@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-shortcuts","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-api-remotes"],"immediately":true},{"id":"@deepseek-ai/dsh-client-locale","url":"plugins/??@deepseek-ai/dsh-client-locale/client.js&rev=e899f692ce77","rev":"e899f692ce77","inject":["@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-api-remotes"],"immediately":true},{"id":"@deepseek-ai/dsh-client-shortcuts","url":"plugins/??@deepseek-ai/dsh-client-shortcuts/client.js&rev=efa9f9d25551","rev":"efa9f9d25551","inject":["@deepseek-ai/dsh-client-locale"]},{"id":"@deepseek-ai/dsh-client-ui-shortcuts","url":"plugins/??@deepseek-ai/dsh-client-ui-shortcuts/client.js&rev=d3a82cf08bf9","rev":"d3a82cf08bf9","inject":["@deepseek-ai/dsh-client-shortcuts","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-settings"]},{"id":"@deepseek-ai/dsh-client-ui-layout","url":"plugins/??@deepseek-ai/dsh-client-ui-layout/client.js&rev=16bfe1ab02f0","rev":"16bfe1ab02f0","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-theme","@deepseek-ai/dsh-client-shortcuts"]},{"id":"@deepseek-ai/dsh-client-ui-renderer","url":"plugins/??@deepseek-ai/dsh-client-ui-renderer/client.js&rev=bbbcbbfde752","rev":"bbbcbbfde752","immediately":true},{"id":"@deepseek-ai/dsh-client-ui-session","url":"plugins/??@deepseek-ai/dsh-client-ui-session/client.js&rev=73e99ad9be93","rev":"73e99ad9be93","inject":["@deepseek-ai/dsh-api-remote-access","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-ui-renderer"]},{"id":"@deepseek-ai/dsh-client-resources","url":"plugins/??@deepseek-ai/dsh-client-resources/client.js&rev=4df21b8e8dc0","rev":"4df21b8e8dc0","inject":["@deepseek-ai/dsh-client-ui-renderer"]},{"id":"@deepseek-ai/dsh-client-ui-sidebar","url":"plugins/??@deepseek-ai/dsh-client-ui-sidebar/client.js&rev=b9eed37eeb35","rev":"b9eed37eeb35","inject":["@deepseek-ai/dsh-api-workspace-controller","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-workspace","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-shortcuts"]},{"id":"@deepseek-ai/dsh-client-ui-sidebar-right","url":"plugins/??@deepseek-ai/dsh-client-ui-sidebar-right/client.js&rev=3fb78ce75ea0","rev":"3fb78ce75ea0","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-resources","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-shortcuts","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-client-ui-sidebar-documentpreview","url":"plugins/??@deepseek-ai/dsh-client-ui-sidebar-documentpreview/client.js&rev=730f6fe55c98","rev":"730f6fe55c98","inject":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-api-workspace-files","@deepseek-ai/dsh-client-resources","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-file-drag","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-client-ui-sidebar-browser","url":"plugins/??@deepseek-ai/dsh-client-ui-sidebar-browser/client.js&rev=1a834d01429c","rev":"1a834d01429c","inject":["@deepseek-ai/dsh-api-workspace-controller","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-session"]},{"id":"@deepseek-ai/dsh-client-ui-sidebar-terminal","url":"plugins/??@deepseek-ai/dsh-client-ui-sidebar-terminal/client.js&rev=1fa1ee24a291","rev":"1fa1ee24a291","inject":["@deepseek-ai/dsh-api-terminal-controller","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-ui-theme","@deepseek-ai/dsh-client-shortcuts"]},{"id":"@deepseek-ai/dsh-client-ui-sidebar-files","url":"plugins/??@deepseek-ai/dsh-client-ui-sidebar-files/client.js&rev=06ac4bb28533","rev":"06ac4bb28533","inject":["@deepseek-ai/dsh-api-workspace-files","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-shortcuts","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-client-ui-settings","url":"plugins/??@deepseek-ai/dsh-client-ui-settings/client.js&rev=ba2a58739ef4","rev":"ba2a58739ef4","inject":["@deepseek-ai/dsh-api-remotes"]},{"id":"@deepseek-ai/dsh-client-ui-settings-general","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-general/client.js&rev=281fc79a5f1c","rev":"281fc79a5f1c","inject":["@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-ui-sidebar","@deepseek-ai/dsh-client-shortcuts","@deepseek-ai/dsh-client-modules","@deepseek-ai/dsh-client-ui-layout"]},{"id":"@deepseek-ai/dsh-client-ui-settings-models","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-models/client.js&rev=4b56abcbf651","rev":"4b56abcbf651","inject":["@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-api-remotes"]},{"id":"@deepseek-ai/dsh-client-ui-plugin-manager","url":"plugins/??@deepseek-ai/dsh-client-ui-plugin-manager/client.js&rev=1653d00f0eaf","rev":"1653d00f0eaf","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-sidebar"]},{"id":"@deepseek-ai/dsh-client-ui-settings-plugin-inventory","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-plugin-inventory/client.js&rev=ed425c22d848","rev":"ed425c22d848","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-agent-preset","@deepseek-ai/dsh-client-modules"]},{"id":"@deepseek-ai/dsh-client-ui-conversation","url":"plugins/??@deepseek-ai/dsh-client-ui-conversation/client.js&rev=8c98b51105d2","rev":"8c98b51105d2","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-file-upload","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-workspace","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-client-ui-approval","url":"plugins/??@deepseek-ai/dsh-client-ui-approval/client.js&rev=552e87936180","rev":"552e87936180","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session"]},{"id":"@deepseek-ai/dsh-message-quotes","url":"plugins/??@deepseek-ai/dsh-message-quotes/client.js&rev=f66176b42f37","rev":"f66176b42f37","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer"]},{"id":"@deepseek-ai/dsh-client-ui-chat","url":"plugins/??@deepseek-ai/dsh-client-ui-chat/client.js&rev=19276111b348","rev":"19276111b348","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-api-workspace-controller","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-input-trigger","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-workspace","@deepseek-ai/dsh-client-ui-file-drag","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-client-ui-brand-official","url":"plugins/??@deepseek-ai/dsh-client-ui-brand-official/client.js&rev=c95577b2e095","rev":"c95577b2e095","inject":["@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-sidebar","@deepseek-ai/dsh-client-ui-conversation"]},{"id":"@deepseek-ai/dsh-client-ui-attachment","url":"plugins/??@deepseek-ai/dsh-client-ui-attachment/client.js&rev=96b9b0c9264b","rev":"96b9b0c9264b","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-trajectory","@deepseek-ai/dsh-client-ui-tool","@deepseek-ai/dsh-client-ui-file-drag","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-client-ui-file-drag","url":"plugins/??@deepseek-ai/dsh-client-ui-file-drag/client.js&rev=918544f02d2b","rev":"918544f02d2b","inject":["@deepseek-ai/dsh-client-ui-layout"]},{"id":"@deepseek-ai/dsh-client-ui-tool","url":"plugins/??@deepseek-ai/dsh-client-ui-tool/client.js&rev=6f76128bf5ce","rev":"6f76128bf5ce","inject":["@deepseek-ai/dsh-api-workspace-controller","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-api-session-controller"]},{"id":"@deepseek-ai/dsh-client-ui-cordis","url":"plugins/??@deepseek-ai/dsh-client-ui-cordis/client.js&rev=f4708fd9fcef","rev":"f4708fd9fcef","inject":["@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-cordis-client-runner","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-tool","@deepseek-ai/dsh-client-ui-sidebar"]},{"id":"@deepseek-ai/dsh-client-ui-workspace","url":"plugins/??@deepseek-ai/dsh-client-ui-workspace/client.js&rev=7f4ca5312e0b","rev":"7f4ca5312e0b","inject":["@deepseek-ai/dsh-api-remote-access","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-api-workspace-controller","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-shortcuts","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-sidebar","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-client-ui-workflow-run","url":"plugins/??@deepseek-ai/dsh-client-ui-workflow-run/client.js&rev=ccbd315991c3","rev":"ccbd315991c3","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-workspace"]},{"id":"@deepseek-ai/dsh-client-ui-input-trigger","url":"plugins/??@deepseek-ai/dsh-client-ui-input-trigger/client.js&rev=ea15c19849f2","rev":"ea15c19849f2","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer"]},{"id":"@deepseek-ai/dsh-client-ui-commands","url":"plugins/??@deepseek-ai/dsh-client-ui-commands/client.js&rev=47a68d68300d","rev":"47a68d68300d","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-input-trigger","@deepseek-ai/dsh-client-ui-conversation"]},{"id":"@deepseek-ai/dsh-client-ui-skill","url":"plugins/??@deepseek-ai/dsh-client-ui-skill/client.js&rev=337b19e223d1","rev":"337b19e223d1","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-tool","@deepseek-ai/dsh-client-ui-input-trigger","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-ui-sidebar-right"]},{"id":"@deepseek-ai/dsh-client-ui-agent-team","url":"plugins/??@deepseek-ai/dsh-client-ui-agent-team/client.js&rev=36740653a5f1","rev":"36740653a5f1","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-primitives"]},{"id":"@deepseek-ai/dsh-client-ui-subagent","url":"plugins/??@deepseek-ai/dsh-client-ui-subagent/client.js&rev=299b658874b6","rev":"299b658874b6","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-resources","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-primitives","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-input-trigger","@deepseek-ai/dsh-client-ui-workspace"]},{"id":"@deepseek-ai/dsh-client-ui-reference","url":"plugins/??@deepseek-ai/dsh-client-ui-reference/client.js&rev=239f8495ef6a","rev":"239f8495ef6a","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-input-trigger","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-client-ui-secret-mask","url":"plugins/??@deepseek-ai/dsh-client-ui-secret-mask/client.js&rev=c6963beda2da","rev":"c6963beda2da","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer"]},{"id":"@deepseek-ai/dsh-client-ui-jobs","url":"plugins/??@deepseek-ai/dsh-client-ui-jobs/client.js&rev=47a4adcaa51a","rev":"47a4adcaa51a","inject":["@deepseek-ai/dsh-api-job-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-primitives"]},{"id":"@deepseek-ai/dsh-client-ui-schedule","url":"plugins/??@deepseek-ai/dsh-client-ui-schedule/client.js&rev=aaeac028ecfc","rev":"aaeac028ecfc","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-api-workspace-controller","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-sidebar","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-tool","@deepseek-ai/dsh-client-ui-workspace","@deepseek-ai/dsh-client-ui-primitives"]},{"id":"@deepseek-ai/dsh-client-ui-goal","url":"plugins/??@deepseek-ai/dsh-client-ui-goal/client.js&rev=36ef45a25b83","rev":"36ef45a25b83","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session"]},{"id":"@deepseek-ai/dsh-client-ui-message-feedback","url":"plugins/??@deepseek-ai/dsh-client-ui-message-feedback/client.js&rev=8a8286abb90f","rev":"8a8286abb90f","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-commands"]},{"id":"@deepseek-ai/dsh-client-ui-model-selection","url":"plugins/??@deepseek-ai/dsh-client-ui-model-selection/client.js&rev=000d36e3612e","rev":"000d36e3612e","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-commands","@deepseek-ai/dsh-api-remotes"]},{"id":"@deepseek-ai/dsh-client-ui-permission-presets","url":"plugins/??@deepseek-ai/dsh-client-ui-permission-presets/client.js&rev=03f8a90015ca","rev":"03f8a90015ca","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-commands","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-ui-settings"]},{"id":"@deepseek-ai/dsh-client-ui-agent-preset","url":"plugins/??@deepseek-ai/dsh-client-ui-agent-preset/client.js&rev=8fccec40c105","rev":"8fccec40c105","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-workspace","@deepseek-ai/dsh-api-remotes"]},{"id":"@deepseek-ai/dsh-client-ui-entry-customization","url":"plugins/??@deepseek-ai/dsh-client-ui-entry-customization/client.js&rev=f3d764c957e3","rev":"f3d764c957e3","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-plugin-manager","@deepseek-ai/dsh-client-ui-workspace"]},{"id":"@deepseek-ai/dsh-client-ui-settings-session-log","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-session-log/client.js&rev=673b2d3f1394","rev":"673b2d3f1394","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-layout"]},{"id":"@deepseek-ai/dsh-client-ui-settings-plugins","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-plugins/client.js&rev=4cf16b0a3920","rev":"4cf16b0a3920","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-settings"]},{"id":"@deepseek-ai/dsh-client-ui-settings-shell","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-shell/client.js&rev=23eba3df9e07","rev":"23eba3df9e07","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-plugin-manager"]},{"id":"@deepseek-ai/dsh-client-ui-settings-agent-loop","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-agent-loop/client.js&rev=b3655b5d6a56","rev":"b3655b5d6a56","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-plugin-manager"]},{"id":"@deepseek-ai/dsh-client-ui-settings-subagent","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-subagent/client.js&rev=b4bab50c9147","rev":"b4bab50c9147","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-plugin-manager","@deepseek-ai/dsh-api-remotes"]},{"id":"@deepseek-ai/dsh-client-ui-settings-web-search","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-web-search/client.js&rev=ec424d57b0d4","rev":"ec424d57b0d4","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-plugin-manager","@deepseek-ai/dsh-api-remotes"]},{"id":"@deepseek-ai/dsh-client-ui-plan","url":"plugins/??@deepseek-ai/dsh-client-ui-plan/client.js&rev=2869e31ef960","rev":"2869e31ef960","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-user-questions","@deepseek-ai/dsh-client-resources","@deepseek-ai/dsh-api-session-controller"]},{"id":"@deepseek-ai/dsh-client-ui-user-questions","url":"plugins/??@deepseek-ai/dsh-client-ui-user-questions/client.js&rev=e5f23cc57c85","rev":"e5f23cc57c85","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-ui-chat"]},{"id":"@deepseek-ai/dsh-client-ui-trajectory","url":"plugins/??@deepseek-ai/dsh-client-ui-trajectory/client.js&rev=fa484e9acafd","rev":"fa484e9acafd","inject":["@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session"]},{"id":"@deepseek-ai/dsh-client-ui-plugin-market","url":"plugins/??@deepseek-ai/dsh-client-ui-plugin-market/client.js&rev=91b48f361968","rev":"91b48f361968","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-plugin-manager"]},{"id":"@local/dsh-session-hub","url":"plugins/??@local/dsh-session-hub/client.js&rev=95eecd6137a3","rev":"95eecd6137a3","inject":["@deepseek-ai/dsh-client-ui-workspace","@deepseek-ai/dsh-client-ui-context-menu","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-locale"],"immediately":true},{"id":"@deepseek-ai/dsh-api-remote-access","url":"plugins/??@deepseek-ai/dsh-api-remote-access/client.js&rev=7785ebbfaf48","rev":"7785ebbfaf48","inject":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-client-ui-renderer"],"external":["@deepseek-ai/dsh-api-gateway/client"]},{"id":"@deepseek-ai/dsh-session-log-export","url":"plugins/??@deepseek-ai/dsh-session-log-export/client.js&rev=7bf1ef2eea15","rev":"7bf1ef2eea15","inject":["@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-commands","@deepseek-ai/dsh-client-ui-context-menu","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-renderer"]},{"id":"@deepseek-ai/dsh-client-file-upload","url":"plugins/??@deepseek-ai/dsh-client-file-upload/client.js&rev=84dc8756a7d7","rev":"84dc8756a7d7","inject":["@deepseek-ai/dsh-api-remotes"],"immediately":true},{"id":"@deepseek-ai/dsh-api-remotes","url":"plugins/??@deepseek-ai/dsh-api-remotes/client.js&rev=5fd498d88a31","rev":"5fd498d88a31","inject":["@deepseek-ai/dsh-api-gateway"],"immediately":true},{"id":"@deepseek-ai/dsh-client-ui-deliverables","url":"plugins/??@deepseek-ai/dsh-client-ui-deliverables/client.js&rev=0efacb8645e1","rev":"0efacb8645e1","inject":["@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-tool","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-context-menu"]},{"id":"@deepseek-ai/dsh-typert-registry","url":"plugins/??@deepseek-ai/dsh-typert-registry/client.js&rev=7d2adefdad5d","rev":"7d2adefdad5d","inject":[],"immediately":true},{"id":"@deepseek-ai/dsh-client-product-analytics","url":"plugins/??@deepseek-ai/dsh-client-product-analytics/client.js&rev=ab0ce35111f2","rev":"ab0ce35111f2","inject":["@deepseek-ai/dsh-api-gateway"]},{"id":"@deepseek-ai/dsh-client-connection","url":"plugins/??@deepseek-ai/dsh-client-connection/client.js&rev=688e7813cdb2","rev":"688e7813cdb2","inject":[],"immediately":true},{"id":"dsh-desktop-statusbar","url":"plugins/??dsh-desktop-statusbar/client.js&rev=86a0732e4da4","rev":"86a0732e4da4","inject":["@deepseek-ai/dsh-client-runtime","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-slots","@deepseek-ai/dsh-client-locale"]},{"id":"@deepseek-ai/dsh-api-session-controller","url":"plugins/??@deepseek-ai/dsh-api-session-controller/client.js&rev=9183fac24ba2","rev":"9183fac24ba2","inject":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-client-file-upload"],"external":["@deepseek-ai/dsh-api-gateway/client"]},{"id":"@deepseek-ai/dsh-api-workspace-controller","url":"plugins/??@deepseek-ai/dsh-api-workspace-controller/client.js&rev=cce1f299753d","rev":"cce1f299753d","inject":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-client-connection"],"external":["@deepseek-ai/dsh-api-gateway/client"]},{"id":"@deepseek-ai/dsh-client-ui-directory-picker-native","url":"plugins/??@deepseek-ai/dsh-client-ui-directory-picker-native/client.js&rev=e1bdec1087cc","rev":"e1bdec1087cc","inject":["@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-workspace"]}],"batches":[{"phase":"bootstrap","url":"plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=35ba19313b05","rev":"35ba19313b05","entries":["@deepseek-ai/dsh-client-modules"]},{"phase":"application","url":"plugins/??@deepseek-ai/dsh-api-gateway/client.js,@deepseek-ai/dsh-client-ui-file-actions/client.js,@deepseek-ai/dsh-client-ui-context-menu/client.js,@deepseek-ai/dsh-client-ui-open-in-app/client.js,@deepseek-ai/dsh-api-job-controller/client.js,@deepseek-ai/dsh-api-terminal-controller/client.js,@deepseek-ai/dsh-api-workspace-files/client.js,@deepseek-ai/dsh-client-ui-settings-account/client.js,@deepseek-ai/dsh-client-ui-account-notifications/client.js,@deepseek-ai/dsh-client-hmr/client.js,@deepseek-ai/dsh-cordis-client-runner/client.js,@deepseek-ai/dsh-client-ui-theme/client.js,@deepseek-ai/dsh-client-locale/client.js,@deepseek-ai/dsh-client-shortcuts/client.js,@deepseek-ai/dsh-client-ui-shortcuts/client.js,@deepseek-ai/dsh-client-ui-layout/client.js,@deepseek-ai/dsh-client-ui-renderer/client.js,@deepseek-ai/dsh-client-ui-session/client.js,@deepseek-ai/dsh-client-resources/client.js,@deepseek-ai/dsh-client-ui-sidebar/client.js,@deepseek-ai/dsh-client-ui-sidebar-right/client.js,@deepseek-ai/dsh-client-ui-sidebar-documentpreview/client.js,@deepseek-ai/dsh-client-ui-sidebar-browser/client.js,@deepseek-ai/dsh-client-ui-sidebar-terminal/client.js,@deepseek-ai/dsh-client-ui-sidebar-files/client.js,@deepseek-ai/dsh-client-ui-settings/client.js,@deepseek-ai/dsh-client-ui-settings-general/client.js,@deepseek-ai/dsh-client-ui-settings-models/client.js,@deepseek-ai/dsh-client-ui-plugin-manager/client.js,@deepseek-ai/dsh-client-ui-settings-plugin-inventory/client.js,@deepseek-ai/dsh-client-ui-conversation/client.js,@deepseek-ai/dsh-client-ui-approval/client.js,@deepseek-ai/dsh-message-quotes/client.js,@deepseek-ai/dsh-client-ui-chat/client.js,@deepseek-ai/dsh-client-ui-brand-official/client.js,@deepseek-ai/dsh-client-ui-attachment/client.js,@deepseek-ai/dsh-client-ui-file-drag/client.js,@deepseek-ai/dsh-client-ui-tool/client.js,@deepseek-ai/dsh-client-ui-cordis/client.js,@deepseek-ai/dsh-client-ui-workspace/client.js,@deepseek-ai/dsh-client-ui-workflow-run/client.js,@deepseek-ai/dsh-client-ui-input-trigger/client.js,@deepseek-ai/dsh-client-ui-commands/client.js,@deepseek-ai/dsh-client-ui-skill/client.js,@deepseek-ai/dsh-client-ui-agent-team/client.js,@deepseek-ai/dsh-client-ui-subagent/client.js,@deepseek-ai/dsh-client-ui-reference/client.js,@deepseek-ai/dsh-client-ui-secret-mask/client.js,@deepseek-ai/dsh-client-ui-jobs/client.js,@deepseek-ai/dsh-client-ui-schedule/client.js,@deepseek-ai/dsh-client-ui-goal/client.js,@deepseek-ai/dsh-client-ui-message-feedback/client.js,@deepseek-ai/dsh-client-ui-model-selection/client.js,@deepseek-ai/dsh-client-ui-permission-presets/client.js,@deepseek-ai/dsh-client-ui-agent-preset/client.js,@deepseek-ai/dsh-client-ui-entry-customization/client.js,@deepseek-ai/dsh-client-ui-settings-session-log/client.js&rev=495763fb34bf","rev":"495763fb34bf","entries":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-client-ui-file-actions","@deepseek-ai/dsh-client-ui-context-menu","@deepseek-ai/dsh-client-ui-open-in-app","@deepseek-ai/dsh-api-job-controller","@deepseek-ai/dsh-api-terminal-controller","@deepseek-ai/dsh-api-workspace-files","@deepseek-ai/dsh-client-ui-settings-account","@deepseek-ai/dsh-client-ui-account-notifications","@deepseek-ai/dsh-client-hmr","@deepseek-ai/dsh-cordis-client-runner","@deepseek-ai/dsh-client-ui-theme","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-client-shortcuts","@deepseek-ai/dsh-client-ui-shortcuts","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-renderer","@deepseek-ai/dsh-client-ui-session","@deepseek-ai/dsh-client-resources","@deepseek-ai/dsh-client-ui-sidebar","@deepseek-ai/dsh-client-ui-sidebar-right","@deepseek-ai/dsh-client-ui-sidebar-documentpreview","@deepseek-ai/dsh-client-ui-sidebar-browser","@deepseek-ai/dsh-client-ui-sidebar-terminal","@deepseek-ai/dsh-client-ui-sidebar-files","@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-ui-settings-general","@deepseek-ai/dsh-client-ui-settings-models","@deepseek-ai/dsh-client-ui-plugin-manager","@deepseek-ai/dsh-client-ui-settings-plugin-inventory","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-ui-approval","@deepseek-ai/dsh-message-quotes","@deepseek-ai/dsh-client-ui-chat","@deepseek-ai/dsh-client-ui-brand-official","@deepseek-ai/dsh-client-ui-attachment","@deepseek-ai/dsh-client-ui-file-drag","@deepseek-ai/dsh-client-ui-tool","@deepseek-ai/dsh-client-ui-cordis","@deepseek-ai/dsh-client-ui-workspace","@deepseek-ai/dsh-client-ui-workflow-run","@deepseek-ai/dsh-client-ui-input-trigger","@deepseek-ai/dsh-client-ui-commands","@deepseek-ai/dsh-client-ui-skill","@deepseek-ai/dsh-client-ui-agent-team","@deepseek-ai/dsh-client-ui-subagent","@deepseek-ai/dsh-client-ui-reference","@deepseek-ai/dsh-client-ui-secret-mask","@deepseek-ai/dsh-client-ui-jobs","@deepseek-ai/dsh-client-ui-schedule","@deepseek-ai/dsh-client-ui-goal","@deepseek-ai/dsh-client-ui-message-feedback","@deepseek-ai/dsh-client-ui-model-selection","@deepseek-ai/dsh-client-ui-permission-presets","@deepseek-ai/dsh-client-ui-agent-preset","@deepseek-ai/dsh-client-ui-entry-customization","@deepseek-ai/dsh-client-ui-settings-session-log"]},{"phase":"application","url":"plugins/??@deepseek-ai/dsh-client-ui-settings-plugins/client.js,@deepseek-ai/dsh-client-ui-settings-shell/client.js,@deepseek-ai/dsh-client-ui-settings-agent-loop/client.js,@deepseek-ai/dsh-client-ui-settings-subagent/client.js,@deepseek-ai/dsh-client-ui-settings-web-search/client.js,@deepseek-ai/dsh-client-ui-plan/client.js,@deepseek-ai/dsh-client-ui-user-questions/client.js,@deepseek-ai/dsh-client-ui-trajectory/client.js,@deepseek-ai/dsh-client-ui-plugin-market/client.js,@local/dsh-session-hub/client.js,@deepseek-ai/dsh-api-remote-access/client.js,@deepseek-ai/dsh-session-log-export/client.js,@deepseek-ai/dsh-client-file-upload/client.js,@deepseek-ai/dsh-api-remotes/client.js,@deepseek-ai/dsh-client-ui-deliverables/client.js,@deepseek-ai/dsh-typert-registry/client.js,@deepseek-ai/dsh-client-product-analytics/client.js,@deepseek-ai/dsh-client-connection/client.js,dsh-desktop-statusbar/client.js,@deepseek-ai/dsh-api-session-controller/client.js,@deepseek-ai/dsh-api-workspace-controller/client.js,@deepseek-ai/dsh-client-ui-directory-picker-native/client.js&rev=3be512ec64be","rev":"3be512ec64be","entries":["@deepseek-ai/dsh-client-ui-settings-plugins","@deepseek-ai/dsh-client-ui-settings-shell","@deepseek-ai/dsh-client-ui-settings-agent-loop","@deepseek-ai/dsh-client-ui-settings-subagent","@deepseek-ai/dsh-client-ui-settings-web-search","@deepseek-ai/dsh-client-ui-plan","@deepseek-ai/dsh-client-ui-user-questions","@deepseek-ai/dsh-client-ui-trajectory","@deepseek-ai/dsh-client-ui-plugin-market","@local/dsh-session-hub","@deepseek-ai/dsh-api-remote-access","@deepseek-ai/dsh-session-log-export","@deepseek-ai/dsh-client-file-upload","@deepseek-ai/dsh-api-remotes","@deepseek-ai/dsh-client-ui-deliverables","@deepseek-ai/dsh-typert-registry","@deepseek-ai/dsh-client-product-analytics","@deepseek-ai/dsh-client-connection","dsh-desktop-statusbar","@deepseek-ai/dsh-api-session-controller","@deepseek-ai/dsh-api-workspace-controller","@deepseek-ai/dsh-client-ui-directory-picker-native"]}]}</script><script>globalThis["__DSH_SHORTCUTS_CONFIG__"] = {"stopSequenceMs":500}</script><script>globalThis["__DSH_DOCUMENT_PREVIEW_CONFIG__"] = {"office":{"maxCachedEntries":8,"maxCachedBytes":67108864,"maxPending":8,"maxReaders":32},"excel":{"maxBytes":16777216,"maxCells":250000,"timeoutMs":15000}}</script><script>globalThis["__DSH_MODELS_ONBOARDING__"] = {"credentialOnboarding":true}</script><script>globalThis["__DSH_REMOTE_ACCESS__"] = {"type":"baseline","owner":true}</script><script>globalThis["__DSH_CONNECTION_RECOVERY__"] = {"backoffBaseMs":500,"backoffFactor":2,"backoffMaxMs":10000,"generationReadyWarnMs":3000,"generationReadyTimeoutMs":15000}</script>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="DSH" />
+    <link rel="icon" type="image/svg+xml" href="./favicon-dark.svg" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" media="(prefers-color-scheme: light)" />
+    <title>DeepSeek Harness</title>
+    <script type="module" crossorigin src="./assets/index-Ciz7DZxv.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/vendor-BUMdD3V7.js">
+    <link rel="stylesheet" crossorigin href="./assets/vendor-DV2921Zo.css">
+    <link rel="stylesheet" crossorigin href="./assets/index-CSAdOBx6.css">
+<script src="./downloads.js"></script>
+</head>
+  <body><script>(() => {
+  const preference = "system"
+  const systemDark = preference === 'system'
+    && typeof matchMedia !== 'undefined'
+    && matchMedia('(prefers-color-scheme: dark)').matches
+  const dark = preference === 'dark' || systemDark
+  document.documentElement.dataset.dsThemeSource = preference
+  document.body.toggleAttribute('data-ds-dark-theme', dark)
+  document.body.style.setProperty("--dsh-content-font-size", "14px")
+  document.body.style.setProperty("--dsh-code-font-size", "11px")
+  document.body.style.setProperty("--dsh-terminal-font-size", "13px")
+})()</script><script>(globalThis.__DSH_BOOT_READY__ ??= Promise.withResolvers()).resolve()</script>
+    <div id="root"></div>
+  </body>
+</html>

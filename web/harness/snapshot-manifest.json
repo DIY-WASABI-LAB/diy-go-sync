@@ -1,0 +1,13 @@
+{
+  "createdAt": "2026-12-26T06:39:41.150Z",
+  "dshVersion": "0.2.2-rc.5",
+  "indexBytes": 82990,
+  "distFiles": 94,
+  "distBytes": 5714315,
+  "bootstrapScriptsInlined": [
+    "plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=7bf74a5f7ed7"
+  ],
+  "transport": "preset-transport.js inline before __DSH_BOOT__; ownsHost=true",
+  "indexSha256": "ec28258b4a5c78d55fa89ea78d8f96c96d5f5f5d937197fa708704330695c5f7",
+  "sourceDist": "F:\\deepseekharness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-web-frontend\\dist"
+}

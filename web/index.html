@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src 'self' https:; connect-src 'self' https: wss:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>DIY-GO-同步端</title>
+  <link rel="icon" type="image/png" href="logo.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app" class="has-global-topbar">
+    <header id="dshTitlebar" class="dsh-titlebar">
+      <button id="dshAppMenuBtn" type="button" class="dsh-titlebar-item" role="menuitem" aria-haspopup="menu" aria-expanded="false">应用</button>
+      <button id="dshEditMenuBtn" type="button" class="dsh-titlebar-item" role="menuitem" aria-haspopup="menu" aria-expanded="false">编辑</button>
+      <button id="globalSettingsBtn" type="button" class="dsh-titlebar-item dsh-titlebar-settings" title="同步端设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94a7.43 7.43 0 0 0 .05-.94 7.43 7.43 0 0 0-.05-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.28 7.28 0 0 0-1.62-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54a7.28 7.28 0 0 0-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L3.11 8.84a.5.5 0 0 0 .12.64l2.03 1.58a7.43 7.43 0 0 0-.05.94 7.43 7.43 0 0 0 .05.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32a.5.5 0 0 0 .6.22l2.39-.96a7.28 7.28 0 0 0 1.62.94l.36 2.54a.5.5 0 0 0 .5.42h3.84a.5.5 0 0 0 .5-.42l.36-2.54a7.28 7.28 0 0 0 1.62-.94l2.39.96a.5.5 0 0 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5A3.5 3.5 0 1 1 15.5 12 3.5 3.5 0 0 1 12 15.5Z"/></svg>
+        <span>设置</span>
+      </button>
+      <span id="globalConnState" class="dsh-titlebar-conn">正在自动连接…</span>
+      <div id="dshTitlebarDrag" class="dsh-titlebar-drag" aria-label="拖动窗口"></div>
+      <div class="dsh-window-controls" aria-label="窗口控制">
+        <button id="winMinBtn" type="button" class="dsh-window-btn" aria-label="最小化" title="最小化">&#xE921;</button>
+        <button id="winMaxBtn" type="button" class="dsh-window-btn" aria-label="最大化" title="最大化">&#xE922;</button>
+        <button id="winCloseBtn" type="button" class="dsh-window-btn dsh-window-close" aria-label="关闭" title="关闭">&#xE8BB;</button>
+      </div>
+    </header>
+    <div id="dshMenuPopup" class="dsh-menu-popup hidden" role="menu"></div>
+    <div id="windowResizeHandles" class="window-resize-handles" aria-hidden="true">
+      <div class="resize-handle resize-top" data-resize="top"></div>
+      <div class="resize-handle resize-right" data-resize="right"></div>
+      <div class="resize-handle resize-bottom" data-resize="bottom"></div>
+      <div class="resize-handle resize-left" data-resize="left"></div>
+      <div class="resize-handle resize-top-left" data-resize="top-left"></div>
+      <div class="resize-handle resize-top-right" data-resize="top-right"></div>
+      <div class="resize-handle resize-bottom-left" data-resize="bottom-left"></div>
+      <div class="resize-handle resize-bottom-right" data-resize="bottom-right"></div>
+    </div>
+    <section id="connectView" class="connect-view">
+      <header class="connect-head">
+        <img class="brand-logo" src="logo.png" alt="DIY-GO">
+        <div class="brand-text">
+          <h1>DIY-GO-同步端</h1>
+          <p>DSH 工作区 · 本地借用 / P2P 同步端</p>
+        </div>
+        <span class="platform-chip">Windows</span>
+      </header>
+
+      <main class="connect-main">
+        <section class="card connect-card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">连接 DSH 工作区</div>
+              <h2>连接 DeepSeek Harness</h2>
+            </div>
+            <span id="linkBadge" class="badge">未连接</span>
+          </div>
+          <p class="lead">默认自动检测并连接本机 DSH，通常无需设置。找不到本机 DSH 时才使用 P2P；首次使用信令需手机授权，之后已保存的房间会自动重连。</p>
+
+          <div id="localPanel" class="local-panel" aria-live="polite">
+            <div class="local-panel-head">
+              <div>
+                <div class="eyebrow">本机 DSH</div>
+                <h3 id="localTitle">检测本机 DSH…</h3>
+                <p id="localHint">查找 127.0.0.1:1237；发现 dsh-screen 时可直接借用，不需要 P2P 房间或信令授权。</p>
+              </div>
+              <button id="localRefreshBtn" type="button" class="btn secondary small">重新检测</button>
+            </div>
+            <label class="local-check"><input id="preferLocalCheck" type="checkbox"> <span>检测到本机 DSH 时优先连接</span></label>
+          </div>
+
+          <div class="p2p-mode-row">
+            <div class="eyebrow">P2P 房间</div>
+            <div class="mode-switch" role="radiogroup" aria-label="P2P 房间操作">
+              <label class="mode-option"><input id="actionCreate" type="radio" name="p2pAction" value="create"><span>创建房间</span></label>
+              <label class="mode-option"><input id="actionJoin" type="radio" name="p2pAction" value="join"><span>加入房间</span></label>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <label id="roomField" class="field">
+              <span>房间号（8 位字母+数字）</span>
+              <input id="roomInput" type="text" maxlength="8" placeholder="例如 8A2K9Q7M" inputmode="text"
+                     autocapitalize="characters" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span id="keyLabel">房间 Key（可选）</span>
+              <input id="keyInput" type="text" maxlength="32" placeholder="留空由服务器生成"
+                     autocapitalize="characters" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>设备名（P2P）</span>
+              <input id="nameInput" type="text" maxlength="20" placeholder="DIY-GO-同步端"
+                     autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+
+          <div id="roomResult" class="room-result hidden" aria-live="polite">
+            <div class="room-result-head">
+              <span>当前 P2P 房间</span>
+              <span class="room-result-hint">把它给同一房间的手机 / 装载器</span>
+            </div>
+            <div class="room-result-row">
+              <span>房间号</span><code id="resultRoom">—</code>
+              <button id="copyRoomBtn" type="button" class="btn secondary small">复制</button>
+            </div>
+            <div class="room-result-row">
+              <span>Key</span><code id="resultKey">—</code>
+              <button id="copyKeyBtn" type="button" class="btn secondary small">复制</button>
+            </div>
+          </div>
+
+          <div class="button-row">
+            <button id="connectBtn" type="button" class="btn primary">连接</button>
+            <button id="disconnectBtn" type="button" class="btn secondary" hidden>取消 / 断开</button>
+          </div>
+
+          <div id="connectStatus" class="status-box" role="status" aria-live="polite">尚未连接；可借用本机 DSH，或在手机授权后于 P2P 区创建/加入房间。</div>
+
+          <div class="identity-row">
+            <span>本机设备号</span>
+            <code id="connectDeviceId">读取中…</code>
+          </div>
+
+          <details class="log-details">
+            <summary>连接日志</summary>
+            <pre id="logBox"></pre>
+          </details>
+        </section>
+
+        <aside class="side-stack">
+          <section class="card side-card auth-card">
+            <div class="eyebrow">PC 信令准入</div>
+            <h2>PC 先由手机授权，进房自动互通</h2>
+            <p>只有经过手机 DIY-GO 授权的 PC 端才能使用信令。首次连接时，同步端会显示 8 位授权码；在手机「设置 → P2P 信令 → 管理电脑授权」输入并确认后，这台 PC 即可创建/加入房间。</p>
+            <ol class="steps">
+              <li><b>手机授权</b>：批准后重试，授权只需一次。</li>
+              <li><b>创建或加入</b>：房间号由服务器分配（8 位字母+数字）；加入必须填写 Key。</li>
+              <li>进入同一房间后不再做配对、设备白名单或「信任」，同房间端点自动互联。</li>
+            </ol>
+            <p class="mini-note">Key 只用于进房；服务端只保存摘要，不保存明文。授权后的 PC 不需要再处理装载器信任。</p>
+          </section>
+
+          <section class="card side-card">
+            <div class="eyebrow">本地借用优先</div>
+            <h2>本地借用不需要房间</h2>
+            <p>如果这台电脑的 <code>dsh-phone-cast</code> 插件（18780）或模型装载器 API Hub（1237）提供 <code>dsh-screen</code>，同步端会自动借用本地接口；不需要 P2P 房间、Key 或信令授权。本机插件入口可同时供 Android 与同步端连接。</p>
+            <ol class="steps">
+              <li>如果改用 P2P，先由手机授权这台 PC（首次），再让装载器远程互联填写同一个房间号和 Key。</li>
+              <li>进入同一房间后，同步端会自动找到 <code>dsh-screen</code>。</li>
+              <li>装载器槽位4启动后，自动进入 DSH 工作区。</li>
+            </ol>
+            <p class="mini-note">同步端不提供模型；完整 DeepSeek Harness 界面由本机 dsh-phone-cast 插件或装载器槽位4提供的 DSH 服务驱动（本地直接连接为 <code>dsh-screen</code>，P2P 下为 <code>s4:dsh-screen</code>），P2P 只传会话信息，不传屏幕画面。</p>
+          </section>
+
+          <section class="side-links">
+            <button id="siteBtn" type="button" class="link-btn">官网 / 模型装载器（jiemoai.work）</button>
+            <span class="version-label">DIY-GO-同步端 1.3.6</span>
+          </section>
+        </aside>
+      </main>
+
+      <footer class="connect-foot">DIY-GO-同步端 1.3.6 · 完整 DeepSeek Harness 界面 · 官网/模型装载器：https://jiemoai.work/</footer>
+    </section>
+
+    <section id="castView" class="cast-view hidden" aria-label="DeepSeek Harness">
+      <iframe id="harnessFrame" class="harness-frame" title="DeepSeek Harness" src="about:blank" allow="clipboard-read; clipboard-write"></iframe>
+      <div id="harnessLoading" class="harness-loading"><div class="overlay-card"><h2>正在载入 DeepSeek Harness</h2><p class="overlay-text">正在通过当前连接读取完整工作区与对话界面…</p></div></div>
+      <div id="castOverlay" class="cast-overlay hidden">
+        <div class="overlay-card">
+          <h2 id="castOverlayTitle"></h2>
+          <p id="castOverlayText" class="overlay-text"></p>
+          <div id="castOverlayActions" class="overlay-actions hidden">
+            <button id="overlayRetryBtn" type="button" class="btn primary">重试</button>
+            <button id="overlayBackBtn" type="button" class="btn secondary">返回主页面</button>
+          </div>
+        </div>
+      </div>
+      <div id="castToast" class="toast hidden" role="status" aria-live="polite"></div>
+    </section>
+
+    <div id="pairGate" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pairTitle">
+      <div class="modal-shade"></div>
+      <div class="modal-card pair-card">
+        <div class="eyebrow">DIY-GO-同步端 · PC 信令授权</div>
+        <h2 id="pairTitle">使用信令前需要手机授权</h2>
+        <p class="lead">这台同步端是 PC 端。只有手机 DIY-GO 批准后，它才能创建或加入房间。</p>
+        <div class="pair-box">
+          <div id="pairCode" class="pair-code">----</div>
+          <div id="pairCountdown" class="pair-countdown">有效期 5:00</div>
+        </div>
+        <ol class="steps pair-steps">
+          <li>打开手机 <b>DIY-GO</b>。</li>
+          <li>进入 <b>设置 → P2P 信令 → 管理电脑授权</b>。</li>
+          <li>输入上面的 8 位授权码，核对后点 <b>确认授权</b>。</li>
+        </ol>
+        <p class="mini-note">授权只放行这台 PC 使用信令。批准后创建/加入房间只用房间号 + Key，进入房间后不再做配对、设备白名单或「信任」，同房间端点自动互联。</p>
+        <p class="mini-note">手机最多授权 2 台电脑；装载器和同步端都会占名额。名额已满时，请先在「管理电脑授权」移除一台。</p>
+        <div class="pair-meta">本机设备号：<code id="pairDeviceId">—</code></div>
+        <div class="pair-actions">
+          <button id="pairContinueBtn" type="button" class="btn primary" disabled>继续 / 检查授权</button>
+          <button id="pairCancelBtn" type="button" class="btn secondary">返回主页面</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="settingsPanel" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div id="settingsShade" class="modal-shade"></div>
+      <div class="modal-card settings-card">
+        <div class="modal-head">
+          <div>
+            <div class="eyebrow">DIY-GO-同步端</div>
+            <h2 id="settingsTitle">同步端设置</h2>
+          </div>
+          <button id="settingsCloseBtn" type="button" class="icon-btn" aria-label="关闭设置">×</button>
+        </div>
+        <div id="settingsSimpleStatus" class="settings-simple-status">正在自动连接可用的 DSH…</div>
+        <details class="settings-details">
+          <summary>连接详情与设备号</summary>
+          <div class="setting-grid">
+            <span>连接方式</span><b id="panelMode">—</b>
+            <span>房间</span><b id="panelRoom">—</b>
+            <span>Key</span><b id="panelKey">—</b>
+            <span>设备名</span><b id="panelName">—</b>
+            <span>装载器</span><b id="panelTarget">—</b>
+            <span>本机设备号</span><code id="panelDeviceId">—</code>
+          </div>
+        </details>
+        <div class="panel-actions">
+          <button id="fullscreenBtn" type="button" class="btn primary">全屏 / 退出全屏（F11）</button>
+          <button id="reloadDshBtn" type="button" class="btn secondary">刷新当前会话</button>
+          <button id="disconnectPanelBtn" type="button" class="btn secondary danger">返回主页面</button>
+        </div>
+        <hr class="rule">
+        <div class="settings-help">
+          <h3>连接模式</h3>
+          <p>本机 <code>dsh-phone-cast</code> 插件（18780）或模型装载器 API Hub（1237）提供 <code>dsh-screen</code> 时，同步端会自动借用本地连接，不需要 P2P 房间；找不到本机 DSH 时才走 P2P。Android 与同步端可以同时连接同一个本机插件。连接成功后直接显示完整 DeepSeek Harness 界面（原版工作区、会话、插件与自动化等），不传输屏幕画面，也不转发键鼠事件。</p>
+          <p>P2P 5.0：PC 使用信令前需先由手机 DIY-GO 授权（首次连接会显示 8 位授权码，在手机「设置 → P2P 信令 → 管理电脑授权」输入）。授权后创建房间由服务器分配 8 位字母+数字房间号，Key 可留空由服务器生成；加入房间必须填写 8 位房间号和 Key。进入同一房间后不再做配对、设备白名单或「信任」，设备自动互联。</p>
+          <h3>会话与输入</h3>
+          <p>在完整 Harness 界面里直接操作会话、输入消息或管理插件与自动化；标题栏「设置」只用于连接与窗口控制。</p>
+          <p>P2P 只传界面所需的会话信息与操作（JSON），不传屏幕 JPEG，也不转发键鼠事件；插件、自动化等实际操作由电脑端 DeepSeek Harness 执行。</p>
+          <p>F11 切换全屏；F2 打开或关闭本面板；Esc 关闭面板。</p>
+        </div>
+        <div class="panel-links">
+          <button id="siteBtn2" type="button" class="link-btn">官网 / 模型装载器（jiemoai.work）</button>
+        </div>
+      </div>
+    </div>
+    <div id="aboutDialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+      <div id="aboutShade" class="modal-shade"></div>
+      <div class="modal-card about-card">
+        <div class="modal-head">
+          <div>
+            <div class="eyebrow">DeepSeek Harness</div>
+            <h2 id="aboutTitle">关于 DeepSeek Harness</h2>
+          </div>
+          <button id="aboutCloseBtn" type="button" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+        <p class="lead">这里是原版 DeepSeek Harness 界面，由 DIY-GO 同步端提供连接。</p>
+        <div class="setting-grid">
+          <span>Harness 版本</span><b id="aboutHarnessVersion">—</b>
+          <span>同步端版本</span><b>DIY-GO-同步端 1.3.6</b>
+        </div>
+      </div>
+    </div>
+    <div id="adBand" class="ad-band hidden" role="complementary" aria-label="广告">
+      <div id="adBandInner" class="ad-band-inner"></div>
+      <button id="adClose" class="ad-close" type="button" aria-label="关闭广告" title="关闭广告">×</button>
+    </div>
+  </div>
+  <script src="wasabi-id47.js"></script>
+  <script src="wasabi-link-pc.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
+

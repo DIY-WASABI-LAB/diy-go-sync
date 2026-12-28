@@ -1,0 +1,3 @@
+# diy-go-sync
+
+Initializing repository...

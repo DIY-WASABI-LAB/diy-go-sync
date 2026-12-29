@@ -517,6 +517,34 @@ namespace DiyGoSync
             return true;
         }
 
+        private const string LocalAuthTokenFileName = "dsh-phone-cast.token";
+
+        private static string ReadLocalPluginToken()
+        {
+            try
+            {
+                string path = Environment.GetEnvironmentVariable("DSH_PHONE_CAST_TOKEN_FILE");
+                if (string.IsNullOrEmpty(path) || path.Trim().Length == 0)
+                {
+                    string dir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DiyGoSync");
+                    path = Path.Combine(dir, LocalAuthTokenFileName);
+                }
+                else
+                {
+                    path = path.Trim();
+                }
+                if (!File.Exists(path)) return "";
+                string token = File.ReadAllText(path, new UTF8Encoding(false)).Trim();
+                if (token.Length < 16 || token.Length > 256) return "";
+                return token;
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         private static bool IsAllowedLocalUrl(Uri uri)
         {
             if (uri == null || !uri.IsAbsoluteUri) return false;
@@ -597,6 +625,14 @@ namespace DiyGoSync
             req.AutomaticDecompression = DecompressionMethods.None;
             req.Accept = "application/json";
             req.UserAgent = "DIY-GO-Sync";
+            if (uri.Port == LocalPluginPort)
+            {
+                string pluginToken = ReadLocalPluginToken();
+                if (!string.IsNullOrEmpty(pluginToken))
+                {
+                    req.Headers[HttpRequestHeader.Authorization] = "Bearer " + pluginToken;
+                }
+            }
             if (method == "POST")
             {
                 req.ContentType = "application/json; charset=utf-8";

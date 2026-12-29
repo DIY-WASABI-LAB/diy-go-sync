@@ -3356,7 +3356,7 @@
     startLoaderAds();
     updateUI();
     refreshConnectHint();
-    logLine('DIY-GO-同步端 1.3.6 已启动（完整 DeepSeek Harness 界面 / P2P 5.0 秒连与同房全互联 / 手机授权准入 / 本机 DSH 直连优先 / 广告可关闭）');
+    logLine('DIY-GO-同步端 1.3.7 已启动（完整 DeepSeek Harness 界面 / P2P 5.0 秒连与同房全互联 / 手机授权准入 / 本机 DSH 直连优先 / 广告可关闭）');
     if (hasLocalBridge()) {
       if (cfg.preferLocal !== false) setStatus('正在自动检测本机 DSH…', 'warn');
       probeLocalLoader().then(function (info) {

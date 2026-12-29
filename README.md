@@ -10,7 +10,8 @@
 - 连接顺序：本机 DSH 插件 18780 → 模型装载器 1237 → P2P
 - WebRTC P2P 直连，无需中继
 - 远程 Key 使用 DPAPI 加密保存，日志脱敏
-- 版本：1.3.6
+- 本机 18780 插件请求自动读取 `%LOCALAPPDATA%\DiyGoSync\dsh-phone-cast.token`（或 `DSH_PHONE_CAST_TOKEN_FILE`）并附加 `Authorization: Bearer`，1237 入口保持原方式
+- 版本：1.3.7
 
 ## 构建
 

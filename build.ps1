@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$NoZip
 )
 
@@ -10,7 +10,7 @@ $lib = Join-Path $root 'lib'
 $build = Join-Path $root 'build'
 $dist = Join-Path $root 'dist'
 $pkgName = 'DIY-GO-同步端'
-$version = '1.3.6'
+$version = '1.3.7'
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { throw '找不到 .NET Framework 4.8 C# 编译器(csc.exe)' }
 foreach ($f in @('Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
